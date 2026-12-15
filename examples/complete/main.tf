@@ -32,6 +32,11 @@ module "nat_instance" {
   instance_type_overrides = ["t4g.small", "t4g.medium", "c7g.medium"]
   capacity_rebalance      = true
 
+  # Replace the instances with ones on the current AMI each Saturday night, one AZ every 45 minutes.
+  instance_refresh_schedule          = "cron(0 2 ? * SAT *)"
+  instance_refresh_schedule_timezone = "Australia/Sydney"
+  instance_refresh_az_offset_minutes = 45
+
   detailed_monitoring = true
 
   allowed_web_domains = [

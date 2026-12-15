@@ -90,6 +90,40 @@ variable "on_demand_percentage_above_base_capacity" {
   default     = null
 }
 
+variable "instance_refresh_schedule" {
+  description = "EventBridge Scheduler cron expression for the instance refresh that replaces each NAT instance with one on the current Amazon Linux 2023 AMI, and so current squid and iptables packages. The minute and hour fields must be plain numbers. In per_az mode each AZ's refresh starts instance_refresh_az_offset_minutes after the previous AZ's. Null turns the schedule off."
+  type        = string
+  default     = "cron(0 3 ? * SUN *)"
+
+  validation {
+    condition = var.instance_refresh_schedule == null || can(regex(
+      "^cron\\(([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) (\\? [^ ]+ [^ ?][^ ]*|[^ ?][^ ]* [^ ]+ \\?) [^ ]+\\)$",
+      var.instance_refresh_schedule,
+    ))
+    error_message = "instance_refresh_schedule must be null or a six-field cron() expression with a single number in the minute and hour fields and ? in exactly one of the day-of-month and day-of-week fields, for example \"cron(0 3 ? * SUN *)\"."
+  }
+}
+
+variable "instance_refresh_schedule_timezone" {
+  description = "IANA time zone of instance_refresh_schedule."
+  type        = string
+  default     = "Australia/Sydney"
+  nullable    = false
+}
+
+variable "instance_refresh_az_offset_minutes" {
+  description = "In per_az mode, the minutes between the start of one AZ's scheduled instance refresh and the next, so that the AZs are never replaced at the same time. A refresh can take about 20 minutes when the launch and termination hooks wait to their timeouts."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.instance_refresh_az_offset_minutes >= 30 && floor(var.instance_refresh_az_offset_minutes) == var.instance_refresh_az_offset_minutes
+    error_message = "instance_refresh_az_offset_minutes must be a whole number of at least 30."
+  }
+
+  nullable = false
+}
+
 variable "instance_type" {
   description = "The instance type to use for the ASG. Also used as the primary instance type in the mixed instances policy."
   type        = string

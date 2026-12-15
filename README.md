@@ -6,6 +6,7 @@ This Terraform module provisions an Amazon Autoscaling group with an EC2 instanc
 
 The module creates:
 - An Autoscaling group to maintain EC2 instances in a running state
+- An EventBridge Scheduler schedule that replaces the instances each week, so they run the current Amazon Linux 2023 release (see [AMI and package updates](#ami-and-package-updates))
 - A Lambda function that moves the private default routes and the Elastic IP to the healthy instance
 - Optionally, one Autoscaling group per availability zone, with failover between the zones (see [Availability modes](#availability-modes))
 - An S3 bucket for the squid configuration files, which each instance applies when they change
@@ -43,6 +44,25 @@ Existing TCP connections through the old instance are dropped at cutover because
 - With `enable_eip = true`, each instance has its own Elastic IP. Traffic can leave from any of them, because of failover, so add all the addresses in the `public_ips` output to third-party allowlists.
 
 A change from `single` to `per_az`, or back, replaces the Auto Scaling groups and the Elastic IPs. During the apply, the private subnets can have no outbound access for some minutes, until the new instances are `InService`. Do the change in a maintenance window. To keep the current Elastic IP, first apply this module version in `single` mode, which moves the Elastic IP in the state to `aws_eip.nat["single"]`. Then move it to the key of one AZ, for example `tofu state mv 'module.nat.aws_eip.nat["single"]' 'module.nat.aws_eip.nat["ap-southeast-2a"]'`, and then apply `per_az`.
+
+## AMI and package updates
+
+The launch template sets the AMI to the public SSM parameter `/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-<arch>`, as `resolve:ssm:...`. EC2 resolves the parameter each time the Auto Scaling group launches an instance, so each new instance boots the current Amazon Linux 2023 (AL2023) release. A new AL2023 release does not change the launch template, so it does not show as drift in a plan.
+
+A running instance does not update itself. AL2023 locks `dnf` to the release of its AMI ([deterministic upgrades](https://docs.aws.amazon.com/linux/al2023/ug/deterministic-upgrades-usage.html)), and AWS releases package and security updates only in new releases. So `dnf upgrade --security` on a running instance does not install newer squid or iptables packages. To keep the packages current, the module replaces the instances on a schedule:
+
+- An EventBridge Scheduler schedule for each Auto Scaling group starts an instance refresh. The default, `instance_refresh_schedule = "cron(0 3 ? * SUN *)"` in `instance_refresh_schedule_timezone = "Australia/Sydney"`, is each Sunday at 03:00.
+- The refresh follows the flow in [Instance replacement and failover](#instance-replacement-and-failover): the replacement launches first, and the routes move to it only after it is ready. Existing TCP connections through the old instance are dropped at cutover, so set the schedule to a low-traffic time.
+- In `per_az` mode, the refresh of each AZ starts `instance_refresh_az_offset_minutes` (default 60) after the refresh of the previous AZ, in AZ name order. So the AZs are never replaced at the same time, and the other AZ can take the traffic if a replacement fails. The last AZ must start before midnight.
+- The refresh replaces the instance even if the AMI did not change since the last refresh.
+- If the refresh cannot start within 15 minutes of its time, for example because another refresh is in progress, it does not run until the next scheduled time. The `AWS/Scheduler` CloudWatch metrics, such as `TargetErrorCount`, show failed starts.
+- Set `instance_refresh_schedule = null` to turn the schedule off. Then an instance gets a new AMI only when the Auto Scaling group replaces it for another reason.
+
+The schedule is used instead of the Auto Scaling group's maximum instance lifetime, because the maximum instance lifetime replaces each instance at a time that you cannot set.
+
+To use a different AMI release before the next scheduled refresh, start an instance refresh on the Auto Scaling group.
+
+The principal that applies the module needs `ssm:GetParameters` on the public parameter, because EC2 and Auto Scaling resolve it when the launch template and the Auto Scaling group are created or updated. It also needs to manage EventBridge Scheduler schedules (`scheduler:CreateSchedule`, `scheduler:UpdateSchedule`, `scheduler:DeleteSchedule`, `scheduler:GetSchedule`) and to pass the schedule role (`iam:PassRole`). The schedule role can start instance refreshes of the module's Auto Scaling groups and read the AMI parameter, and nothing else.
 
 ## Instance health
 
@@ -153,10 +173,6 @@ python3 -m venv .venv
 
 The Terraform module has Terratest tests. They validate the [examples](examples/) and run `tests/*.tftest.hcl` with mocked providers. See [tests/README.md](tests/README.md).
 
-## Notes
-
-- The launch template uses the newest Amazon Linux 2023 AMI. When a newer AMI is available, the next apply updates the launch template and starts an instance refresh.
-
 <!-- BEGIN_TF_DOCS -->
 
 
@@ -173,6 +189,9 @@ The Terraform module has Terratest tests. They validate the [examples](examples/
 | <a name="input_detailed_monitoring"></a> [detailed\_monitoring](#input\_detailed\_monitoring) | Whether or not to enable detailed monitoring for the EC2 instance. | `bool` | `false` | no |
 | <a name="input_enable_eip"></a> [enable\_eip](#input\_enable\_eip) | Whether or not to enable a consistent elastic IP for the EC2 instances. | `bool` | `false` | no |
 | <a name="input_enable_spot_instance"></a> [enable\_spot\_instance](#input\_enable\_spot\_instance) | Whether or not to use spot instances for the ASG. | `bool` | `false` | no |
+| <a name="input_instance_refresh_az_offset_minutes"></a> [instance\_refresh\_az\_offset\_minutes](#input\_instance\_refresh\_az\_offset\_minutes) | In per\_az mode, the minutes between the start of one AZ's scheduled instance refresh and the next, so that the AZs are never replaced at the same time. A refresh can take about 20 minutes when the launch and termination hooks wait to their timeouts. | `number` | `60` | no |
+| <a name="input_instance_refresh_schedule"></a> [instance\_refresh\_schedule](#input\_instance\_refresh\_schedule) | EventBridge Scheduler cron expression for the instance refresh that replaces each NAT instance with one on the current Amazon Linux 2023 AMI, and so current squid and iptables packages. The minute and hour fields must be plain numbers. In per\_az mode each AZ's refresh starts instance\_refresh\_az\_offset\_minutes after the previous AZ's. Null turns the schedule off. | `string` | `"cron(0 3 ? * SUN *)"` | no |
+| <a name="input_instance_refresh_schedule_timezone"></a> [instance\_refresh\_schedule\_timezone](#input\_instance\_refresh\_schedule\_timezone) | IANA time zone of instance\_refresh\_schedule. | `string` | `"Australia/Sydney"` | no |
 | <a name="input_instance_type"></a> [instance\_type](#input\_instance\_type) | The instance type to use for the ASG. Also used as the primary instance type in the mixed instances policy. | `string` | `"t4g.small"` | no |
 | <a name="input_instance_type_overrides"></a> [instance\_type\_overrides](#input\_instance\_type\_overrides) | Additional instance types for the mixed instances policy. Provides more capacity pools for spot and improves availability. When empty, only var.instance\_type is used. | `list(string)` | `[]` | no |
 | <a name="input_name"></a> [name](#input\_name) | The name to use for resources. | `string` | `"nat"` | no |
@@ -230,8 +249,10 @@ The Terraform module has Terratest tests. They validate the [examples](examples/
 | [aws_iam_policy.lambda](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_policy) | resource |
 | [aws_iam_role.asg_lifecycle](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
 | [aws_iam_role.instance](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
+| [aws_iam_role.instance_refresh](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
 | [aws_iam_role.lambda](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
 | [aws_iam_role_policy.asg_lifecycle](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
+| [aws_iam_role_policy.instance_refresh](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy_attachment.cloudwatch](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
 | [aws_iam_role_policy_attachment.custom](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
 | [aws_iam_role_policy_attachment.lambda_custom](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
@@ -240,6 +261,7 @@ The Terraform module has Terratest tests. They validate the [examples](examples/
 | [aws_lambda_permission.lifecycle_sns](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lambda_permission) | resource |
 | [aws_lambda_permission.reconcile_schedule](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lambda_permission) | resource |
 | [aws_launch_template.nat](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/launch_template) | resource |
+| [aws_scheduler_schedule.instance_refresh](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/scheduler_schedule) | resource |
 | [aws_security_group.instance](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
 | [aws_sns_topic.asg_lifecycle](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/sns_topic) | resource |
 | [aws_sns_topic_subscription.lambda_sub](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/sns_topic_subscription) | resource |
@@ -247,10 +269,10 @@ The Terraform module has Terratest tests. They validate the [examples](examples/
 | [aws_vpc_security_group_egress_rule.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [archive_file.lambda_source_code](https://registry.terraform.io/providers/hashicorp/archive/latest/docs/data-sources/file) | data source |
-| [aws_ami.amazon_linux_2](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ami) | data source |
 | [aws_caller_identity.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
 | [aws_ec2_instance_type.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ec2_instance_type) | data source |
 | [aws_iam_policy_document.instance](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
+| [aws_iam_policy_document.instance_refresh](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_iam_policy_document.lambda](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
 | [aws_region.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/region) | data source |
 | [aws_route_table.private](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/route_table) | data source |

@@ -1,5 +1,6 @@
 locals {
-  architecture = data.aws_ec2_instance_type.this.supported_architectures[0]
+  architecture      = data.aws_ec2_instance_type.this.supported_architectures[0]
+  ami_ssm_parameter = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${local.architecture}"
 }
 
 data "aws_region" "current" {}
@@ -27,19 +28,4 @@ data "aws_subnet" "public" {
 data "aws_route_table" "private" {
   count     = length(var.private_subnet_ids)
   subnet_id = var.private_subnet_ids[count.index]
-}
-
-data "aws_ami" "amazon_linux_2" {
-  most_recent = true
-  owners      = ["amazon"]
-
-  filter {
-    name   = "name"
-    values = ["al2023-ami-2023*${local.architecture}"]
-  }
-
-  filter {
-    name   = "virtualization-type"
-    values = ["hvm"]
-  }
 }

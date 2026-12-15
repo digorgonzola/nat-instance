@@ -19,7 +19,7 @@ The unit tests do not need AWS credentials:
 | `TestRootModuleStructure` | The module files, and the files it reads with `file()` and `templatefile()`, exist. |
 | `TestExampleStructure` | Each example has `main.tf`, `variables.tf` and `outputs.tf`. |
 | `TestValidateExamples` | `init` and `validate` pass for each example, and so for the root module. |
-| `TestNativeTerraformTests` | Runs `nat_instance.tftest.hcl`. It applies the module with mocked providers and checks the instance replacement settings: launch before terminate, the termination hook, the reconcile schedule and the EIP permissions. |
+| `TestNativeTerraformTests` | Runs `nat_instance.tftest.hcl`. It applies the module with mocked providers and checks the instance replacement settings: launch before terminate, the termination hook, the reconcile schedule, the EIP permissions, the AMI that the launch template resolves at launch, and the scheduled instance refresh of each Auto Scaling group. |
 
 To run them:
 

@@ -237,8 +237,10 @@ resource "aws_iam_instance_profile" "instance" {
 }
 
 resource "aws_launch_template" "nat" {
-  name          = "${local.name}-launchtemplate"
-  image_id      = data.aws_ami.amazon_linux_2.id
+  name = "${local.name}-launchtemplate"
+  # EC2 resolves the parameter at each launch, so a new AL2023 release changes neither the
+  # template nor the plan. Scheduled instance refreshes (instance_refresh.tf) pick it up.
+  image_id      = "resolve:ssm:${local.ami_ssm_parameter}"
   instance_type = var.instance_type
 
   block_device_mappings {

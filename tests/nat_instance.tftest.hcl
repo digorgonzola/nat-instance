@@ -24,6 +24,9 @@ mock_provider "aws" {
   mock_resource "aws_s3_bucket" {
     defaults = { arn = "arn:aws:s3:::mock" }
   }
+  mock_resource "aws_scheduler_schedule" {
+    defaults = { arn = "arn:aws:scheduler:ap-southeast-2:123456789012:schedule/default/mock" }
+  }
   mock_resource "aws_eip" {
     defaults = { arn = "arn:aws:ec2:ap-southeast-2:123456789012:elastic-ip/eipalloc-mock" }
   }
@@ -35,9 +38,6 @@ mock_provider "aws" {
   }
   mock_data "aws_subnet" {
     defaults = { cidr_block = "10.0.1.0/24" }
-  }
-  mock_data "aws_ami" {
-    defaults = { id = "ami-12345678" }
   }
   mock_data "aws_region" {
     defaults = { name = "ap-southeast-2", region = "ap-southeast-2" }
@@ -182,6 +182,146 @@ run "only_the_instance_decides_it_is_unhealthy" {
   }
 }
 
+run "launch_template_resolves_current_ami_at_launch" {
+  command = plan
+
+  assert {
+    condition     = aws_launch_template.nat.image_id == "resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+    error_message = "The launch template must resolve the current AL2023 AMI at launch, so a new AMI is not plan drift."
+  }
+}
+
+run "launch_template_resolves_x86_64_ami" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["x86_64"] }
+  }
+
+  assert {
+    condition     = aws_launch_template.nat.image_id == "resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+    error_message = "An x86_64 instance type must launch the x86_64 AMI."
+  }
+}
+
+run "scheduled_refresh_replaces_instance_weekly" {
+  command = apply
+
+  assert {
+    condition = (
+      length(aws_scheduler_schedule.instance_refresh) == 1 &&
+      aws_scheduler_schedule.instance_refresh["single"].schedule_expression == "cron(0 3 ? * SUN *)" &&
+      aws_scheduler_schedule.instance_refresh["single"].schedule_expression_timezone == "Australia/Sydney" &&
+      aws_scheduler_schedule.instance_refresh["single"].target[0].arn == "arn:aws:scheduler:::aws-sdk:autoscaling:startInstanceRefresh" &&
+      aws_scheduler_schedule.instance_refresh["single"].target[0].role_arn == aws_iam_role.instance_refresh[0].arn
+    )
+    error_message = "The ASG must get a weekly instance refresh from EventBridge Scheduler."
+  }
+
+  assert {
+    condition = jsondecode(aws_scheduler_schedule.instance_refresh["single"].target[0].input) == {
+      AutoScalingGroupName = aws_autoscaling_group.nat["single"].name
+      Strategy             = "Rolling"
+    }
+    error_message = "The refresh must not use skip matching, which AWS refuses with an SSM parameter AMI, and must use the ASG's launch-before-terminate maintenance policy."
+  }
+
+  assert {
+    condition = (
+      toset(flatten([for statement in data.aws_iam_policy_document.instance_refresh.statement : statement.actions if statement.sid == "StartInstanceRefresh"])) == toset(["autoscaling:StartInstanceRefresh"]) &&
+      toset(flatten([for statement in data.aws_iam_policy_document.instance_refresh.statement : statement.resources if statement.sid == "StartInstanceRefresh"])) == toset(["arn:aws:autoscaling:ap-southeast-2:123456789012:autoScalingGroup:*:autoScalingGroupName/t-asg"])
+    )
+    error_message = "The schedule role must only start instance refreshes of the module's ASGs."
+  }
+
+  assert {
+    condition = (
+      toset(flatten([for statement in data.aws_iam_policy_document.instance_refresh.statement : statement.actions if statement.sid == "ResolveAmiParameter"])) == toset(["ssm:GetParameters"]) &&
+      toset(flatten([for statement in data.aws_iam_policy_document.instance_refresh.statement : statement.resources if statement.sid == "ResolveAmiParameter"])) == toset(["arn:aws:ssm:ap-southeast-2::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"])
+    )
+    error_message = "The schedule role must be able to read only the AMI parameter of the launch template."
+  }
+
+  assert {
+    condition     = toset([for statement in data.aws_iam_policy_document.instance_refresh.statement : statement.sid]) == toset(["StartInstanceRefresh", "ResolveAmiParameter"])
+    error_message = "The schedule role must have no other permissions."
+  }
+
+  assert {
+    condition = one(jsondecode(aws_iam_role.instance_refresh[0].assume_role_policy).Statement).Condition == {
+      StringEquals = {
+        "aws:SourceAccount" = "123456789012"
+        "aws:SourceArn"     = "arn:aws:scheduler:ap-southeast-2:123456789012:schedule-group/default"
+      }
+    }
+    error_message = "Scheduler sets aws:SourceArn to the schedule group, so the trust policy must name the group of the schedules."
+  }
+}
+
+run "scheduled_refresh_can_be_turned_off" {
+  command = apply
+
+  variables {
+    instance_refresh_schedule = null
+  }
+
+  assert {
+    condition     = length(aws_scheduler_schedule.instance_refresh) == 0 && length(aws_iam_role.instance_refresh) == 0
+    error_message = "A null instance_refresh_schedule must create no schedule and no role."
+  }
+}
+
+run "invalid_instance_refresh_schedule_fails" {
+  command = plan
+
+  variables {
+    instance_refresh_schedule = "rate(7 days)"
+  }
+
+  expect_failures = [var.instance_refresh_schedule]
+}
+
+run "instance_refresh_schedule_with_hour_range_fails" {
+  command = plan
+
+  variables {
+    instance_refresh_schedule = "cron(0 1-3 ? * SUN *)"
+  }
+
+  expect_failures = [var.instance_refresh_schedule]
+}
+
+run "instance_refresh_schedule_without_question_mark_fails" {
+  command = plan
+
+  variables {
+    instance_refresh_schedule = "cron(0 3 * * SUN *)"
+  }
+
+  expect_failures = [var.instance_refresh_schedule]
+}
+
+run "instance_refresh_schedule_with_two_question_marks_fails" {
+  command = plan
+
+  variables {
+    instance_refresh_schedule = "cron(0 3 ? * ? *)"
+  }
+
+  expect_failures = [var.instance_refresh_schedule]
+}
+
+run "fractional_instance_refresh_az_offset_fails" {
+  command = plan
+
+  variables {
+    instance_refresh_az_offset_minutes = 45.5
+  }
+
+  expect_failures = [var.instance_refresh_az_offset_minutes]
+}
+
 run "invalid_spot_allocation_strategy_fails" {
   command = plan
 
@@ -283,6 +423,96 @@ run "per_az_runs_one_instance_and_eip_per_az" {
     )) == 2
     error_message = "Each instance must be allowed to complete its own ASG's lifecycle actions."
   }
+}
+
+run "per_az_staggers_scheduled_refreshes" {
+  command = apply
+
+  variables {
+    availability_mode                  = "per_az"
+    instance_refresh_schedule          = "cron(30 2 ? * SAT *)"
+    instance_refresh_schedule_timezone = "UTC"
+    instance_refresh_az_offset_minutes = 45
+  }
+
+  override_data {
+    target = data.aws_subnet.public["subnet-pub-a"]
+    values = { availability_zone = "az-a" }
+  }
+  override_data {
+    target = data.aws_subnet.public["subnet-pub-b"]
+    values = { availability_zone = "az-b" }
+  }
+  override_data {
+    target = data.aws_subnet.private["subnet-priv-a"]
+    values = { availability_zone = "az-a", cidr_block = "10.0.1.0/24" }
+  }
+  override_data {
+    target = data.aws_subnet.private["subnet-priv-b"]
+    values = { availability_zone = "az-b", cidr_block = "10.0.2.0/24" }
+  }
+  override_data {
+    target = data.aws_route_table.private[0]
+    values = { id = "rtb-a" }
+  }
+  override_data {
+    target = data.aws_route_table.private[1]
+    values = { id = "rtb-b" }
+  }
+
+  assert {
+    condition = (
+      aws_scheduler_schedule.instance_refresh["az-a"].schedule_expression == "cron(30 2 ? * SAT *)" &&
+      aws_scheduler_schedule.instance_refresh["az-b"].schedule_expression == "cron(15 3 ? * SAT *)" &&
+      aws_scheduler_schedule.instance_refresh["az-b"].schedule_expression_timezone == "UTC"
+    )
+    error_message = "The AZs must be refreshed one after the other, never at the same time."
+  }
+
+  assert {
+    condition = (
+      jsondecode(aws_scheduler_schedule.instance_refresh["az-a"].target[0].input).AutoScalingGroupName == aws_autoscaling_group.nat["az-a"].name &&
+      jsondecode(aws_scheduler_schedule.instance_refresh["az-b"].target[0].input).AutoScalingGroupName == aws_autoscaling_group.nat["az-b"].name &&
+      length(one([for statement in data.aws_iam_policy_document.instance_refresh.statement : statement.resources if statement.sid == "StartInstanceRefresh"])) == 2
+    )
+    error_message = "Each AZ's schedule must refresh its own ASG, and the role must cover both ASGs."
+  }
+}
+
+run "per_az_rejects_refresh_after_midnight" {
+  command = plan
+
+  variables {
+    availability_mode         = "per_az"
+    instance_refresh_schedule = "cron(30 23 ? * SUN *)"
+  }
+
+  override_data {
+    target = data.aws_subnet.public["subnet-pub-a"]
+    values = { availability_zone = "az-a" }
+  }
+  override_data {
+    target = data.aws_subnet.public["subnet-pub-b"]
+    values = { availability_zone = "az-b" }
+  }
+  override_data {
+    target = data.aws_subnet.private["subnet-priv-a"]
+    values = { availability_zone = "az-a", cidr_block = "10.0.1.0/24" }
+  }
+  override_data {
+    target = data.aws_subnet.private["subnet-priv-b"]
+    values = { availability_zone = "az-b", cidr_block = "10.0.2.0/24" }
+  }
+  override_data {
+    target = data.aws_route_table.private[0]
+    values = { id = "rtb-a" }
+  }
+  override_data {
+    target = data.aws_route_table.private[1]
+    values = { id = "rtb-b" }
+  }
+
+  expect_failures = [aws_scheduler_schedule.instance_refresh]
 }
 
 run "per_az_rejects_route_table_shared_across_azs" {
